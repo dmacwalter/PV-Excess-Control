@@ -1,6 +1,7 @@
 """Shared test fixtures for PV Excess Control tests."""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
@@ -298,6 +299,8 @@ def coordinator_factory():
         # want to exercise solar sufficiency can override the patch.
         coord._grid_charge_shed_pending_since = None
         coord._battery_priority_hold = set()
+        coord._battery_priority_hold_until = None
+        coord._grid_charge_lock = asyncio.Lock()
         coord._solar_can_fill_battery = MagicMock(return_value=False)
 
         return coord
@@ -324,3 +327,13 @@ def freeze_time(monkeypatch):
         def tick(self, seconds: float):
             self._t += seconds
     return _FT
+
+
+@pytest.fixture(autouse=True)
+def _restore_options_flow_config_entry():
+    """Some tests replace config_entry on the options flow class itself."""
+    yield
+    from custom_components.pv_excess_control.config_flow import PvExcessControlOptionsFlow
+
+    if "config_entry" in vars(PvExcessControlOptionsFlow):
+        del PvExcessControlOptionsFlow.config_entry

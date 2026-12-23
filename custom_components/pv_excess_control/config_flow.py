@@ -795,6 +795,19 @@ def _battery_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
 BATTERY_SCHEMA = _battery_schema()
 
 
+# Grid-charge fields the form leaves out when they are cleared
+_GRID_CHARGE_OPTIONAL_KEYS = (
+    CONF_BATTERY_GRID_CHARGE_POWER_W,
+    CONF_INVERTER_FORCE_CHARGE_ENABLE_ENTITY,
+    CONF_INVERTER_FORCE_CHARGE_ENABLE_ENGAGE_VALUE,
+    CONF_INVERTER_FORCE_CHARGE_ENABLE_DISENGAGE_VALUE,
+    CONF_INVERTER_FORCE_CHARGE_MODE_ENTITY,
+    CONF_INVERTER_FORCE_CHARGE_MODE_ENGAGE_VALUE,
+    CONF_INVERTER_FORCE_CHARGE_MODE_DISENGAGE_VALUE,
+    CONF_INVERTER_FORCE_CHARGE_POWER_ENTITY,
+)
+
+
 def _validate_battery_section(data: dict) -> None:
     """Validate the battery section's grid-charge wiring. Raises vol.Invalid on bad input."""
     enable_entity = data.get(CONF_INVERTER_FORCE_CHARGE_ENABLE_ENTITY)
@@ -1407,7 +1420,12 @@ class PvExcessControlOptionsFlow(config_entries.OptionsFlow):
             if not errors:
                 self.data.update(user_input)
                 # Clean optional battery fields not present in user_input
-                for key in [CONF_MIN_BATTERY_SOC, CONF_BATTERY_MAX_DISCHARGE_ENTITY, CONF_BATTERY_MAX_DISCHARGE_DEFAULT]:
+                for key in [
+                    CONF_MIN_BATTERY_SOC,
+                    CONF_BATTERY_MAX_DISCHARGE_ENTITY,
+                    CONF_BATTERY_MAX_DISCHARGE_DEFAULT,
+                    *_GRID_CHARGE_OPTIONAL_KEYS,
+                ]:
                     if key not in user_input:
                         self.data.pop(key, None)
                 return await self.async_step_settings()
@@ -1464,6 +1482,9 @@ class PvExcessControlOptionsFlow(config_entries.OptionsFlow):
                     CONF_BATTERY_MAX_DISCHARGE_ENTITY,
                     CONF_BATTERY_MAX_DISCHARGE_DEFAULT,
                     CONF_MIN_BATTERY_SOC,
+                    CONF_AUTO_BATTERY_GRID_CHARGE,
+                    CONF_GRID_CHARGE_ENGAGE_MIN_DURATION_MINUTES,
+                    *_GRID_CHARGE_OPTIONAL_KEYS,
                 ]:
                     self.data.pop(key, None)
 

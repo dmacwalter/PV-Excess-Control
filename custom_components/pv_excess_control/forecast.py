@@ -10,6 +10,8 @@ from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
 from typing import Any
 
+from homeassistant.util import dt as dt_util
+
 from .models import ForecastData, HourlyForecast
 
 _LOGGER = logging.getLogger(__name__)
@@ -261,11 +263,15 @@ def _parse_iso(value) -> datetime | None:
     so period_start may be a datetime object (not a string).
     """
     if isinstance(value, datetime):
-        return value
-    try:
-        return datetime.fromisoformat(str(value))
-    except (ValueError, TypeError):
-        return None
+        dt = value
+    else:
+        try:
+            dt = datetime.fromisoformat(str(value))
+        except (ValueError, TypeError):
+            return None
+    # Forecast.Solar gives local times without a zone. Everything they are
+    # compared with has one, and mixing the two raises.
+    return dt if dt.tzinfo else dt.replace(tzinfo=dt_util.get_default_time_zone())
 
 
 def create_forecast_provider(provider_type: str, forecast_entity: str) -> ForecastProvider:
