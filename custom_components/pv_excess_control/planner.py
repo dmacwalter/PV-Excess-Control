@@ -9,6 +9,7 @@ Pure Python - no HA dependencies.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -1028,11 +1029,12 @@ class Planner:
         current_soc: float | None,
         export_limit: float | None,
         base_load_watts: float = 500.0,
+        runtime_today: dict[str, timedelta] | None = None,
     ) -> Plan:
         """Create a complete plan for the next 24 hours.
 
         Orchestrates all planning steps:
-        1. Build timeline from forecast and tariff data
+        1. Build timeline from forecast and tariff data, from now on
         2. Calculate battery strategy (if battery present)
         3. Schedule appliances (greedy, priority-ordered)
         4. Apply weather pre-planning
@@ -1047,6 +1049,8 @@ class Planner:
             current_soc: Current battery SoC (0-100), or None if no battery.
             export_limit: Feed-in limit in watts, or None.
             base_load_watts: Household base load in watts.
+            runtime_today: Runtime each appliance has already had today, by
+                appliance id. Counts towards its minimum daily runtime.
 
         Returns:
             A complete Plan for the planning horizon.
@@ -1054,7 +1058,9 @@ class Planner:
         now = datetime.now(self.tz)
 
         # 1. Build timeline
-        timeline = self.build_timeline(forecast, tariff.windows, base_load_watts)
+        timeline = self._drop_past(
+            self.build_timeline(forecast, tariff.windows, base_load_watts), now
+        )
 
         # 2. Calculate battery strategy
         if battery_config is not None and current_soc is not None:
@@ -1086,7 +1092,8 @@ class Planner:
 
         # 3. Schedule appliances
         entries = self.schedule_appliances(
-            timeline, battery_allocation, appliances,
+            timeline, battery_allocation,
+            self._credit_runtime(appliances, runtime_today or {}),
             cheap_price_threshold=tariff.cheap_price_threshold,
         )
 
@@ -1127,6 +1134,32 @@ class Planner:
             len(timeline), len(plan.entries), plan.confidence * 100,
         )
         return plan
+
+    @staticmethod
+    def _drop_past(timeline: list[TimeSlot], now: datetime) -> list[TimeSlot]:
+        """Drop slots that are over and start the slot in progress at ``now``.
+
+        Tariffs usually list the whole day, so the timeline starts at midnight.
+        """
+        return [
+            replace(slot, start=max(slot.start, now))
+            for slot in timeline
+            if slot.end > now
+        ]
+
+    @staticmethod
+    def _credit_runtime(
+        appliances: list[ApplianceConfig], runtime_today: dict[str, timedelta]
+    ) -> list[ApplianceConfig]:
+        """Reduce each minimum daily runtime by what has already run today."""
+        return [
+            replace(a, min_daily_runtime=max(
+                a.min_daily_runtime - runtime_today[a.id], timedelta(0)
+            ))
+            if a.min_daily_runtime is not None and a.id in runtime_today
+            else a
+            for a in appliances
+        ]
 
     def _deduct_scheduled_entries(
         self,

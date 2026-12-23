@@ -349,18 +349,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.appliance_min_daily_runtime: dict[str, int | None] = {}
         self.appliance_max_daily_runtime: dict[str, int | None] = {}
 
-        # Initialize runtime priorities and runtime limits from saved subentry data
-        subentries = getattr(config_entry, "subentries", {})
-        for subentry_id, subentry in subentries.items():
-            d = subentry.data
-            saved_priority = d.get(CONF_APPLIANCE_PRIORITY, 500)
-            self.appliance_priorities[subentry_id] = saved_priority
-            # Seed only when the key exists; absence means "no override" —
-            # the read path falls through to subentry.data.
-            if CONF_MIN_DAILY_RUNTIME in d:
-                self.appliance_min_daily_runtime[subentry_id] = d[CONF_MIN_DAILY_RUNTIME]
-            if CONF_MAX_DAILY_RUNTIME in d:
-                self.appliance_max_daily_runtime[subentry_id] = d[CONF_MAX_DAILY_RUNTIME]
+        self.sync_runtime_settings(config_entry)
 
         # Track last-set battery discharge limit to avoid redundant calls.
         # Seed from actual entity value on startup to avoid unnecessary service calls.
@@ -462,6 +451,26 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             controller_interval,
             self._planner_interval,
         )
+
+    def sync_runtime_settings(self, config_entry: ConfigEntry) -> None:
+        """Copy priority and min/max runtime from the saved subentry data.
+
+        These runtime values win over subentry.data when the appliance configs
+        are built, so they must follow every saved change, not just startup.
+        """
+        for subentry_id, subentry in getattr(config_entry, "subentries", {}).items():
+            d = subentry.data
+            self.appliance_priorities[subentry_id] = d.get(CONF_APPLIANCE_PRIORITY, 500)
+            # Hold a limit only when the key exists; absence means "no
+            # override" and the read path falls through to subentry.data.
+            for key, limits in (
+                (CONF_MIN_DAILY_RUNTIME, self.appliance_min_daily_runtime),
+                (CONF_MAX_DAILY_RUNTIME, self.appliance_max_daily_runtime),
+            ):
+                if key in d:
+                    limits[subentry_id] = d[key]
+                else:
+                    limits.pop(subentry_id, None)
 
     # ------------------------------------------------------------------
     # Inverter grid-charge helpers (Task 10 plumbing)
@@ -1955,6 +1964,10 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 battery_config=battery_config,
                 current_soc=battery_soc,
                 export_limit=export_limit,
+                runtime_today={
+                    aid: state.runtime_today
+                    for aid, state in self.appliance_states.items()
+                },
             )
             _LOGGER.debug(
                 "Planner generated plan with %d entries, confidence %.2f",
