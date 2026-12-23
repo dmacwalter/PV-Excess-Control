@@ -33,6 +33,12 @@ def _dt(hour: int, minute: int = 0) -> datetime:
     return datetime(2026, 3, 22, hour, minute, 0, tzinfo=timezone.utc)
 
 
+@pytest.fixture(autouse=True)
+def _start_of_the_test_day(freezer):
+    """Slots below are on 2026-03-22; the planner drops slots already past."""
+    freezer.move_to(_dt(0))
+
+
 def _make_hourly_forecast(
     start_hour: int,
     watts: float,

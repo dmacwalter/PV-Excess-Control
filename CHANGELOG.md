@@ -915,10 +915,36 @@ With the cap removed, 6 cases fail: the 14:33 reading on all three
 topologies and the three optimizer cases that depend on it. Full suite on
 Home Assistant 2026.9.3: 967 passed.
 
+### 25. Planner looks forward only, and form edits apply at once (0.3.18)
+
+**Hours already past.** A tariff usually lists the whole day, so the planning
+timeline started at midnight at any time of day. An appliance with a deadline
+is scheduled earliest slot first, so its minimum runtime always went into the
+small hours. A pool needing 3 h by 15:50 was "planned" for 00:00-11:00 even
+when the plan was made at 13:00, and lost the plan's lower start threshold
+from 11:00.
+
+`create_plan()` now drops slots that are over and starts the slot in progress
+at the current time. The scheduler also counts the runtime an appliance has
+already had today, so a plan made at 13:00 asks only for what is still owed,
+and for nothing once the minimum is met.
+
+**Edits in the appliance form.** Priority and minimum/maximum daily runtime
+are held in runtime values that win over the saved appliance data. They were
+filled at startup only, and a form edit does not reload the integration, so
+the old values stayed in use until the next restart. They now follow every
+saved change, still without a reload. The number entities were not affected.
+
+**Tests.** `tests/test_planner_past_slots.py` (8 cases) and
+`tests/test_form_edit_applies.py` (5 cases). 12 of the 13 fail on 0.3.17; the
+other guards the number entities. `tests/test_planner.py` now runs with the
+clock set to the start of the day its slots are on.
+
 ---
 
 ## Testing status
 
+- **0.3.18:** full suite 980 passed (Python 3.14). See section 25.
 - **0.3.17:** full suite 967 passed on Home Assistant 2026.9.3 (Python 3.14).
   24 new tests in `tests/test_grid_charged_battery.py`; 6 of them fail with
   the cap removed. See section 24.
