@@ -940,10 +940,55 @@ saved change, still without a reload. The number entities were not affected.
 other guards the number entities. `tests/test_planner.py` now runs with the
 clock set to the start of the day its slots are on.
 
+### 26. Auto grid charge fixes (0.3.19)
+
+> **Not tried on a real inverter.** These changes pass the automated tests
+> against a simulated inverter only. The author does not use auto grid charge.
+> If you do, watch the first few charges. The manual Force Charge switch sends
+> the same inverter commands, so it is affected too.
+
+**Target time.** Three faults kept auto grid charge from starting:
+
+- A target time stored as `16:00` instead of `16:00:00` was not understood,
+  and auto grid charge never ran, with nothing in the log. The form's default
+  is `16:00`.
+- Once the target time had passed for the day, nothing engaged until midnight.
+  For a target such as 07:00 that ruled out the whole evening. A target before
+  noon now means the next morning once today's has passed. Later targets still
+  wait for the next day, so solar gets its chance first.
+- The time came from the system clock's zone, not Home Assistant's. The two
+  can differ, for example in a container without a time zone set.
+
+**Battery-priority hold.** The hold from section 8 was meant to end at the
+target time but did not check it. An appliance stayed off for as long as the
+price was cheap and the battery below target. It now ends at the target time.
+
+**Inverter commands.** Commands were sent without waiting for the result, so
+they could overlap, and the integration recorded a charge as started or stopped
+even when the inverter refused. Each command now waits for the one before it
+(30 s limit). A failure is logged and tried again on the next cycle, and a
+half-finished start is undone. The switches use the same code.
+
+**Forecast.Solar.** Forecast times without a time zone raised an error in the
+solar check and stopped the whole control cycle. They are now read as local.
+
+**Options form.** Clearing a grid charge field, or changing the inverter type
+from hybrid to standard, left the old grid charge settings in place.
+
+**Still open.** Charging starts at the latest time that reaches the target by
+the target time. It does not look at when the cheap price ends, so a cheap
+period that ends well before the target time can be missed. Set the target
+time to the end of the cheap period.
+
+**Tests.** `tests/test_grid_charge_fixes.py`, 15 cases, 14 of which fail on
+0.3.18.
+
 ---
 
 ## Testing status
 
+- **0.3.19:** full suite 995 passed (Python 3.14). Not tried on a real
+  inverter. See section 26.
 - **0.3.18:** full suite 980 passed (Python 3.14). See section 25.
 - **0.3.17:** full suite 967 passed on Home Assistant 2026.9.3 (Python 3.14).
   24 new tests in `tests/test_grid_charged_battery.py`; 6 of them fail with

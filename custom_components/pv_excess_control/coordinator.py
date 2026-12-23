@@ -20,6 +20,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_ALLOW_GRID_CHARGING,
@@ -322,6 +323,10 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._inverter_ctl: InverterGridChargeController | None = self._build_inverter_controller()
         self._grid_charge_engaged: bool = config_entry.data.get("_grid_charge_engaged", False)
         self._grid_charge_engage_ts: float | None = None
+        # The control cycle and the switches both command the inverter
+        self._grid_charge_lock = asyncio.Lock()
+        # When the current battery-priority hold ends (its target time)
+        self._battery_priority_hold_until: datetime | None = None
         self._grid_charge_shed_pending_since: float | None = None
         # Consecutive controller cycles showing the grid-charged-battery
         # signature (see _exclude_grid_charged_battery).
@@ -476,6 +481,24 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # Inverter grid-charge helpers (Task 10 plumbing)
     # ------------------------------------------------------------------
 
+    def _battery_target_dt(self, now: datetime) -> datetime | None:
+        """Return when the battery is next due at its target, or None.
+
+        A morning target (before noon) that has passed today means tomorrow
+        morning, so the evening and night before count towards it. Once a
+        later target has passed there is nothing to work towards until the
+        next day, when solar gets its chance first.
+        """
+        target = self.config_entry.data.get(CONF_BATTERY_TARGET_TIME)
+        if isinstance(target, str):
+            target = _parse_time_string(target)
+        if not target:
+            return None
+        target_dt = datetime.combine(now.date(), target, tzinfo=now.tzinfo)
+        if target_dt > now:
+            return target_dt
+        return target_dt + timedelta(days=1) if target < time(12, 0) else None
+
     def _solar_can_fill_battery(
         self,
         power_state: Any,
@@ -504,28 +527,17 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Returns True  → solar is on track, do not grid charge yet.
         Returns False → solar cannot fill battery in time, grid charge needed.
         """
-        from datetime import datetime
-
         d = self.config_entry.data
         capacity_kwh = d.get(CONF_BATTERY_CAPACITY)
-        target_time_str = d.get(CONF_BATTERY_TARGET_TIME)
         grid_charge_kw = (d.get(CONF_BATTERY_GRID_CHARGE_POWER_W) or 3500) / 1000
 
-        if not capacity_kwh or not target_time_str or current_soc is None:
+        if not capacity_kwh or current_soc is None:
             return True  # Cannot assess — do not trigger unnecessarily
 
-        try:
-            if isinstance(target_time_str, str):
-                t = datetime.strptime(target_time_str, "%H:%M:%S").time()
-            else:
-                t = target_time_str
-        except (ValueError, TypeError):
-            return True
-
-        now = datetime.now().astimezone()
-        target_dt = now.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
-        if target_dt <= now:
-            return True  # Past target time — never engage grid charging here
+        now = dt_util.now()
+        target_dt = self._battery_target_dt(now)
+        if target_dt is None:
+            return True  # No target, or today's has passed
 
         hours_remaining = (target_dt - now).total_seconds() / 3600.0
         kwh_needed = max((target_soc - current_soc) / 100.0 * capacity_kwh, 0.0)
@@ -754,13 +766,47 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if runtime_today >= config.min_daily_runtime:
             return False
         remaining = (config.min_daily_runtime - runtime_today).total_seconds()
-        now = datetime.now().time()
+        now = dt_util.now().time()
         now_seconds = now.hour * 3600 + now.minute * 60 + now.second
         deadline = config.schedule_deadline
         deadline_seconds = deadline.hour * 3600 + deadline.minute * 60
         if deadline_seconds <= now_seconds:
             deadline_seconds += 86400
         return (deadline_seconds - now_seconds) <= remaining * 1.1
+
+    async def async_engage_grid_charge(self, power_w: float) -> bool:
+        """Start forced grid charge. Return True only if this call started it.
+
+        A failure is logged and leaves the state as it was, so the next
+        control cycle tries again.
+        """
+        async with self._grid_charge_lock:
+            if self._grid_charge_engaged:
+                return False
+            try:
+                await self._inverter_ctl.engage(power_w)
+            except Exception as err:  # noqa: BLE001 - any failure means "not engaged"
+                _LOGGER.warning("Could not start grid charge, will retry: %r", err)
+                return False
+            self._grid_charge_engaged = True
+            self._grid_charge_engage_ts = _time.monotonic()
+            self._persist_grid_charge_state(True)
+            return True
+
+    async def async_disengage_grid_charge(self) -> bool:
+        """Stop forced grid charge. Return True only if this call stopped it."""
+        async with self._grid_charge_lock:
+            if not self._grid_charge_engaged:
+                return False
+            try:
+                await self._inverter_ctl.disengage()
+            except Exception as err:  # noqa: BLE001 - any failure means "still engaged"
+                _LOGGER.warning("Could not stop grid charge, will retry: %r", err)
+                return False
+            self._grid_charge_engaged = False
+            self._grid_charge_engage_ts = None
+            self._persist_grid_charge_state(False)
+            return True
 
     async def async_set_auto_grid_charge(self, enabled: bool) -> None:
         """Apply a runtime change to auto battery grid charge.
@@ -778,11 +824,8 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._grid_charge_engaged
             and self._inverter_ctl is not None
             and not self.force_charge
+            and await self.async_disengage_grid_charge()
         ):
-            await self._inverter_ctl.disengage()
-            self._grid_charge_engaged = False
-            self._grid_charge_engage_ts = None
-            self._persist_grid_charge_state(False)
             _LOGGER.info("Auto grid charge switched off; disengaged inverter force-charge")
         self._grid_charge_shed_pending_since = None
         hold = getattr(self, "_battery_priority_hold", None)
@@ -886,6 +929,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 hold = getattr(self, "_battery_priority_hold", None)
                 if hold is None:
                     hold = self._battery_priority_hold = set()
+                self._battery_priority_hold_until = self._battery_target_dt(dt_util.now())
                 if not hold.issuperset(shed_now):
                     hold.update(shed_now)
                     self._persist_battery_priority_hold()
@@ -910,11 +954,21 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # "solar now covers target" would be circular — solar only covers it
         # *because* the appliance is being held off.
         hold = getattr(self, "_battery_priority_hold", None)
-        if hold and not (auto_flag and cheap_now and soc_below_target):
+        if hold:
+            now = dt_util.now()
+            if self._battery_priority_hold_until is None:  # restored after a restart
+                self._battery_priority_hold_until = self._battery_target_dt(now)
+            until = self._battery_priority_hold_until
+            past_target = until is None or now >= until
+        else:
+            self._battery_priority_hold_until = None
+            past_target = False
+        if hold and (past_target or not (auto_flag and cheap_now and soc_below_target)):
             _LOGGER.info(
                 "Releasing battery-priority hold on %s", sorted(hold),
             )
             hold.clear()
+            self._battery_priority_hold_until = None
             self._persist_battery_priority_hold()
 
         auto_should_engage = (
@@ -929,12 +983,9 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._force_charge_prev = self.force_charge
 
         if should_engage and not self._grid_charge_engaged:
-            await self._inverter_ctl.engage(power_w)
-            self._grid_charge_engaged = True
-            self._grid_charge_engage_ts = _time.monotonic()
-            self._persist_grid_charge_state(True)
+            started = await self.async_engage_grid_charge(power_w)
             method = getattr(self.notifications, "notify_battery_grid_charge_engaged", None)
-            if method is not None:
+            if started and method is not None:
                 try:
                     await method(power_w)
                 except Exception:
@@ -943,16 +994,13 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elif (not should_engage) and self._grid_charge_engaged:
             elapsed = _time.monotonic() - (self._grid_charge_engage_ts or 0.0)
             if elapsed >= min_dur_s or force_off_edge:
-                await self._inverter_ctl.disengage()
-                self._grid_charge_engaged = False
-                self._grid_charge_engage_ts = None
-                self._persist_grid_charge_state(False)
+                stopped = await self.async_disengage_grid_charge()
                 reason = (
                     "manual force_charge switch off" if force_off_edge
                     else "price above threshold or SoC reached target"
                 )
                 method = getattr(self.notifications, "notify_battery_grid_charge_disengaged", None)
-                if method is not None:
+                if stopped and method is not None:
                     try:
                         await method(reason)
                     except Exception:

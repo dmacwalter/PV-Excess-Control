@@ -154,6 +154,7 @@ class TestSwitchEntities:
         from custom_components.pv_excess_control.switch import ForceChargeSwitch
 
         coord = _make_coordinator(force_charge=False)
+        coord.async_engage_grid_charge = AsyncMock()
         switch = ForceChargeSwitch(coord)
         switch.async_write_ha_state = MagicMock()
 

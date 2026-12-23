@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import time as _time
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
@@ -121,30 +120,20 @@ class ForceChargeSwitch(_PvExcessSwitchBase):
     async def async_turn_on(self, **kwargs) -> None:
         self.coordinator.force_charge = True
         self._persist("force_charge", True)
-        if (
-            self.coordinator._inverter_ctl is not None
-            and not self.coordinator._grid_charge_engaged
-        ):
+        if self.coordinator._inverter_ctl is not None:
             power_w = self.coordinator.config_entry.data.get(CONF_BATTERY_GRID_CHARGE_POWER_W)
             if power_w is not None:
-                await self.coordinator._inverter_ctl.engage(power_w)
-                self.coordinator._grid_charge_engaged = True
-                self.coordinator._grid_charge_engage_ts = _time.monotonic()
-                self.coordinator._persist_grid_charge_state(True)
+                await self.coordinator.async_engage_grid_charge(power_w)
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs) -> None:
         self.coordinator.force_charge = False
         self._persist("force_charge", False)
         if (
-            self.coordinator._grid_charge_engaged
-            and self.coordinator._inverter_ctl is not None
+            self.coordinator._inverter_ctl is not None
             and not self.coordinator.auto_should_engage_now()
         ):
-            await self.coordinator._inverter_ctl.disengage()
-            self.coordinator._grid_charge_engaged = False
-            self.coordinator._grid_charge_engage_ts = None
-            self.coordinator._persist_grid_charge_state(False)
+            await self.coordinator.async_disengage_grid_charge()
         self.async_write_ha_state()
 
 
